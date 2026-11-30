@@ -1,6 +1,6 @@
 {
   "name": "opencode-termux-notify",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Android/Termux notifications for OpenCode2 with focus suppression and tap-to-session navigation",
   "license": "MIT",
   "type": "module",

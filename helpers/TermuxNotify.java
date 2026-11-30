@@ -1,10 +1,13 @@
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * Post an Android notification as com.termux with an activity content intent.
@@ -313,6 +316,135 @@ public final class TermuxNotify {
         return false;
     }
 
+    private static Set<Integer> activeIds(Object context) throws Exception {
+        Set<Integer> ids = new TreeSet<>();
+        Class<?> nmClass = Class.forName("android.app.NotificationManager");
+        Object active = nmClass.getMethod("getActiveNotifications").invoke(notificationManager(context));
+        int length = java.lang.reflect.Array.getLength(active);
+        for (int i = 0; i < length; i++) {
+            Object sbn = java.lang.reflect.Array.get(active, i);
+            Object value = sbn.getClass().getMethod("getId").invoke(sbn);
+            if (value instanceof Integer) ids.add((Integer) value);
+        }
+        return ids;
+    }
+
+    private static String readText(File file) {
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] data = new byte[(int) Math.min(file.length(), 4096)];
+            int length = in.read(data);
+            return length <= 0 ? "" : new String(data, 0, length, "UTF-8");
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static int selfPid() {
+        try {
+            return Integer.parseInt(new File("/proc/self").getCanonicalFile().getName());
+        } catch (Throwable ignored) {
+            return (int) (System.currentTimeMillis() & 0x7fffffff);
+        }
+    }
+
+    private static int lockPid(String token) {
+        try {
+            return Integer.parseInt(token.split("-", 2)[0]);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static String acquireWatcherLock(File lock) throws Exception {
+        if (lock.exists()) {
+            int pid = lockPid(readText(lock).trim());
+            if (pid > 0 && new File("/proc/" + pid).exists()) return null;
+            lock.delete();
+        }
+        if (!lock.createNewFile()) return null;
+        String token = selfPid() + "-" + System.nanoTime();
+        try (FileOutputStream out = new FileOutputStream(lock)) {
+            out.write(token.getBytes("UTF-8"));
+        }
+        return token;
+    }
+
+    private static void releaseWatcherLock(File lock, String token) {
+        if (token != null && token.equals(readText(lock).trim())) lock.delete();
+    }
+
+    private static void writeActiveSnapshot(File snapshot, long sampledAt, Set<Integer> ids) {
+        File tmp = new File(snapshot.getPath() + ".tmp-" + selfPid());
+        try (FileOutputStream out = new FileOutputStream(tmp);
+             OutputStreamWriter writer = new OutputStreamWriter(out, "UTF-8")) {
+            writer.write("#" + sampledAt + "\n");
+            for (Integer id : ids) writer.write(id + "\n");
+        } catch (Throwable t) {
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(snapshot)) {
+            snapshot.delete();
+            tmp.renameTo(snapshot);
+        }
+    }
+
+    private static boolean ownerAlive(String owner) {
+        if (owner == null || owner.isEmpty()) return true;
+        try {
+            return new File("/proc/" + Integer.parseInt(owner)).exists();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void watch(Object context, Map<String, String> options) throws Exception {
+        String queueDir = option(options, "--queue-dir", DEFAULT_QUEUE_DIR);
+        String owner = option(options, "--owner", "");
+        long interval = 250;
+        try {
+            interval = Math.max(100, Math.min(2000, Long.parseLong(option(options, "--interval", "250"))));
+        } catch (Throwable ignored) {
+        }
+        ensureDir(queueDir);
+        File lock = new File(queueDir, ".watcher.lock");
+        String token = acquireWatcherLock(lock);
+        if (token == null) return;
+
+        File snapshot = new File(queueDir, ".active-ids");
+        Set<Integer> last = null;
+        long lastWrite = 0;
+        long lastOwnerCheck = 0;
+        try {
+            while (true) {
+                long now = System.currentTimeMillis();
+                if (now - lastOwnerCheck >= 1000) {
+                    lastOwnerCheck = now;
+                    if (!ownerAlive(owner)) break;
+                }
+                // Sample time is taken before the query. If a notification is
+                // posted while the query is in progress, the snapshot is
+                // conservatively older than that notification's queue entry.
+                long sampledAt = System.currentTimeMillis();
+                Set<Integer> ids;
+                try {
+                    ids = activeIds(context);
+                } catch (Throwable ignored) {
+                    Thread.sleep(interval);
+                    continue;
+                }
+                if (!ids.equals(last) || sampledAt - lastWrite >= 1000) {
+                    writeActiveSnapshot(snapshot, sampledAt, ids);
+                    last = ids;
+                    lastWrite = sampledAt;
+                }
+                Thread.sleep(interval);
+            }
+        } finally {
+            releaseWatcherLock(lock, token);
+        }
+    }
+
     private static void post(Object context, Map<String, String> options) throws Exception {
         String title = option(options, "--title", "OpenCode");
         String content = option(options, "--content", "");
@@ -389,7 +521,7 @@ public final class TermuxNotify {
     }
 
     private static void usage() {
-        System.out.println("usage: TermuxNotify post|active|active-ids|cancel|cancel-event|cancel-session|cancel-run|delete-channel ...");
+        System.out.println("usage: TermuxNotify post|active|active-ids|watch|cancel|cancel-event|cancel-session|cancel-run|delete-channel ...");
     }
 
     public static void main(String[] args) {
@@ -407,14 +539,9 @@ public final class TermuxNotify {
                 int id = Integer.parseInt(args[1]);
                 System.out.println(isActive(context, id) ? "1" : "0");
             } else if ("active-ids".equals(command)) {
-                Class<?> nmClass = Class.forName("android.app.NotificationManager");
-                Object active = nmClass.getMethod("getActiveNotifications").invoke(notificationManager(context));
-                int length = java.lang.reflect.Array.getLength(active);
-                for (int i = 0; i < length; i++) {
-                    Object sbn = java.lang.reflect.Array.get(active, i);
-                    Object value = sbn.getClass().getMethod("getId").invoke(sbn);
-                    if (value instanceof Integer) System.out.println(value);
-                }
+                for (Integer id : activeIds(context)) System.out.println(id);
+            } else if ("watch".equals(command)) {
+                watch(context, parse(java.util.Arrays.copyOfRange(args, 1, args.length)));
             } else if ("cancel".equals(command)) {
                 if (args.length < 2) throw new IllegalArgumentException("cancel requires id");
                 int id = Integer.parseInt(args[1]);

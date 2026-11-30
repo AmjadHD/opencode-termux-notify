@@ -17,11 +17,17 @@ const MAX_LOG = 2_000_000
 const QUEUE_INTERVAL = 2000
 const QUEUE_MEDIUM_INTERVAL = 1000
 const QUEUE_MEDIUM_AGE_MS = 10 * 60_000
+const QUEUE_IDLE_INTERVAL = 500
 const QUEUE_FAST_INTERVAL = 500
 const QUEUE_FAST_AGE_MS = 60_000
 const TAP_GRACE_MS = 1000
 const PROCESSOR_LOCK = `${QUEUE_DIR}/.processor.lock`
 const PROCESSOR_LOCK_STALE_MS = 15_000
+const ACTIVE_SNAPSHOT = `${QUEUE_DIR}/.active-ids`
+const WATCHER_LOCK = `${QUEUE_DIR}/.watcher.lock`
+const ACTIVE_SNAPSHOT_MAX_AGE_MS = 3000
+const ACTIVE_SNAPSHOT_WAIT_MS = 2000
+const WATCHER_START_RETRY_MS = 10_000
 const INSTANCE_ID = String(process.pid)
 const INSTANCE_DIR = `${DATA_DIR}/notify-instances`
 const INSTANCE_SESSION = `${INSTANCE_DIR}/${INSTANCE_ID}.session`
@@ -33,6 +39,8 @@ type FocusState = "unknown" | "focused" | "blurred"
 let focusState: FocusState = "unknown"
 let ownTermuxSession = ""
 let wakeQueue: (() => void) | undefined
+let watcherStartedAt = 0
+let activeSnapshotWaitSince = 0
 
 function log(message: string) {
   try {
@@ -121,10 +129,12 @@ function queueOwner(path: string) {
 
 function queuePollDelay() {
   let medium = false
+  let queued = false
   try {
     const now = Date.now()
     for (const entry of readdirSync(QUEUE_DIR)) {
       if (!entry.endsWith(".queue")) continue
+      queued = true
       try {
         const age = now - statSync(`${QUEUE_DIR}/${entry}`).mtimeMs
         if (age < QUEUE_FAST_AGE_MS) return QUEUE_FAST_INTERVAL
@@ -132,7 +142,8 @@ function queuePollDelay() {
       } catch {}
     }
   } catch {}
-  return medium ? QUEUE_MEDIUM_INTERVAL : QUEUE_INTERVAL
+  if (medium) return QUEUE_MEDIUM_INTERVAL
+  return queued ? QUEUE_INTERVAL : QUEUE_IDLE_INTERVAL
 }
 
 function isLimitError(error: any) {
@@ -245,7 +256,68 @@ function runSuffix(sessionID: string, event: any) {
 
 let queueBusy = false
 
-function checkActiveIds() {
+function readActiveSnapshot() {
+  try {
+    const lines = readFileSync(ACTIVE_SNAPSHOT, "utf8").split(/\r?\n/)
+    const sampledAt = Number((lines[0] || "").replace(/^#/, ""))
+    if (!Number.isFinite(sampledAt) || sampledAt <= 0) return null
+    if (Date.now() - sampledAt > ACTIVE_SNAPSHOT_MAX_AGE_MS) return null
+    const ids = new Set<number>()
+    for (let i = 1; i < lines.length; i++) {
+      const id = Number(lines[i].trim())
+      if (Number.isInteger(id) && id > 0) ids.add(id)
+    }
+    return { sampledAt, ids }
+  } catch {
+    return null
+  }
+}
+
+// Keep one active-notification watcher per data directory. The helper lock
+// prevents two Termux tabs from starting competing pollers.
+function startWatcher() {
+  const now = Date.now()
+  if (now - watcherStartedAt < WATCHER_START_RETRY_MS) return
+  watcherStartedAt = now
+  try {
+    const existing = readFileSync(WATCHER_LOCK, "utf8").trim().split("-", 1)[0] || ""
+    if (pidAlive(existing)) return
+  } catch {}
+  try {
+    mkdirSync(QUEUE_DIR, { recursive: true })
+    const child = spawn(
+      APP_PROCESS,
+      ["/system/bin", "TermuxNotify", "watch", "--owner", INSTANCE_ID, "--queue-dir", QUEUE_DIR],
+      {
+        stdio: "ignore",
+        detached: true,
+        env: { ...process.env, CLASSPATH: NOTIFY_JAR },
+      },
+    )
+    child.on("error", (error) => log(`watcher failed: ${String(error)}`))
+    child.unref()
+  } catch (error) {
+    log(`watcher failed: ${String(error)}`)
+  }
+}
+
+function checkActiveIds(minQueueMtime = 0): Promise<Set<number> | null> {
+  const snapshot = readActiveSnapshot()
+  if (snapshot && snapshot.sampledAt >= minQueueMtime) {
+    activeSnapshotWaitSince = 0
+    return Promise.resolve(snapshot.ids)
+  }
+
+  // The watcher refreshes its snapshot every 250 ms. If a notification was
+  // just queued, wait briefly for a sample that is newer than the queue entry
+  // instead of spawning the slow app_process helper on every normal post.
+  if (!activeSnapshotWaitSince) activeSnapshotWaitSince = Date.now()
+  if (Date.now() - activeSnapshotWaitSince < ACTIVE_SNAPSHOT_WAIT_MS) {
+    return Promise.resolve(null)
+  }
+  activeSnapshotWaitSince = 0
+  startWatcher()
+
   return new Promise<Set<number> | null>((resolve) => {
     try {
       execFile(
@@ -305,7 +377,11 @@ async function processQueue(context: any) {
       for (const entry of entries) {
         const path = `${QUEUE_DIR}/${entry}`
         try {
-          if (entry.includes(".queue.processing-") || entry.includes(".navigated")) {
+          if (
+            entry.includes(".queue.processing-") ||
+            entry.includes(".navigated") ||
+            entry.startsWith(".active-ids.tmp-")
+          ) {
             if (now - statSync(path).mtimeMs > 300_000) rmSync(path, { force: true })
           } else if (entry.endsWith(".inactive")) {
             const id = entry.slice(0, -".inactive".length)
@@ -359,9 +435,16 @@ async function processQueue(context: any) {
     }
     files = owned
 
-    // One helper call gives us the state of every queued notification. This avoids
-    // starting a separate app_process for every notification on every poll.
-    const activeIds = files.length ? await checkActiveIds() : new Set<number>()
+    // The watcher keeps a small active-notification snapshot current. It avoids
+    // spawning app_process (which can take seconds) on every poll. Fall back to
+    // the helper if the snapshot is missing or stale.
+    let newestQueueMtime = 0
+    for (const file of files) {
+      try {
+        newestQueueMtime = Math.max(newestQueueMtime, statSync(`${QUEUE_DIR}/${file}`).mtimeMs)
+      } catch {}
+    }
+    const activeIds = files.length ? await checkActiveIds(newestQueueMtime) : new Set<number>()
     for (const file of files) {
       const id = file.slice(0, -".queue".length)
       if (!/^\d+$/.test(id)) {
@@ -617,6 +700,7 @@ function notify(
     if (sound) args.push("--sound")
     else args.push("--silent")
     if (sessionID) args.push("--session", String(sessionID))
+    startWatcher()
     try {
       const child = spawn(APP_PROCESS, ["/system/bin", "TermuxNotify", ...args], {
         stdio: "ignore",
@@ -649,6 +733,8 @@ export default Plugin.define({
     log(
       `loaded instance=${INSTANCE_ID} own=${ownTermuxSession || "?"} current=${currentSession || "?"} sessions=${termuxSessionCount()}`,
     )
+
+    startWatcher()
 
     let queueStopped = false
     let queueTimer: ReturnType<typeof setTimeout> | undefined

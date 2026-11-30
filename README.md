@@ -78,6 +78,11 @@ enabled. Restart the OpenCode TUI after changing the configuration.
   TUI process that posted it. Only that process handles the entry, so two
   OpenCode instances cannot navigate each other's session list. Entries left by
   a dead TUI process are cancelled.
+- A small long-lived helper watches active notification IDs every 250 ms and
+  writes an atomic snapshot when they change (with a once-per-second refresh).
+  This avoids starting `app_process` (which can take seconds) for every poll. It
+  exits shortly after the TUI process that started it. If the watcher is
+  unavailable, the plugin falls back to the regular helper call.
 - New notifications are polled every 500 ms for the first minute, every second
   for the next ten minutes, and every 2 s afterwards. A tap is normally
   navigated in about 1-2 s; the one-second grace period is used to distinguish a
@@ -92,7 +97,8 @@ enabled. Restart the OpenCode TUI after changing the configuration.
 
 Runtime state:
 
-- queue: `~/.local/share/opencode/notify-queue/`
+- queue: `~/.local/share/opencode/notify-queue/` (also holds the watcher lock and
+  active-notification snapshot)
 - dismiss markers: `~/.local/share/opencode/notify-dismissed/`
 - run IDs: `~/.local/share/opencode/notify-runs/`
 - per-process Termux session mapping: `~/.local/share/opencode/notify-instances/`

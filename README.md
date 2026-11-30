@@ -74,10 +74,19 @@ enabled. Restart the OpenCode TUI after changing the configuration.
   `PendingIntent.getActivity(...)` content intent for `TermuxActivity`.
 - A delete intent to `TermuxService` writes a swipe marker. The plugin treats a
   notification that disappears without that marker as a tap.
-- Each notification has a queue entry containing the OpenCode session. The
-  plugin navigates to that session after a tap.
-- Focus is checked through the TUI renderer and the Android activity task state.
-  Notifications are suppressed while Termux is focused.
+- Each notification has a queue entry containing the OpenCode session and the
+  TUI process that posted it. Only that process handles the entry, so two
+  OpenCode instances cannot navigate each other's session list. Entries left by
+  a dead TUI process are cancelled.
+- New notifications are polled every 500 ms for the first minute, every second
+  for the next ten minutes, and every 2 s afterwards. A tap is normally
+  navigated in about 1-2 s; the one-second grace period is used to distinguish a
+  tap from a swipe marker.
+- Focus is checked through the Android activity task state. With one Termux
+  terminal session, notifications are suppressed while Termux is focused. With
+  more than one session, Termux does not expose which tab is selected, so
+  notifications are delivered even while Termux is in the foreground. Set
+  `OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS=1` to suppress in that case too.
 - Finished/failed notifications use run-specific IDs, and helper/plugin locks
   prevent duplicate posts and navigation when the TUI hot-reloads.
 
@@ -86,6 +95,7 @@ Runtime state:
 - queue: `~/.local/share/opencode/notify-queue/`
 - dismiss markers: `~/.local/share/opencode/notify-dismissed/`
 - run IDs: `~/.local/share/opencode/notify-runs/`
+- per-process Termux session mapping: `~/.local/share/opencode/notify-instances/`
 - log: `~/.local/share/opencode/termux-tui-plugin.log`
 
 ## Configuration
@@ -115,6 +125,8 @@ The plugin honors OpenCode's attention settings:
 | `OPENCODE_TERMUX_NOTIFY_RUN_DIR` | `$DATA/notify-runs` |
 | `OPENCODE_TERMUX_NOTIFY_LOG` | `$DATA/termux-tui-plugin.log` |
 | `OPENCODE_TERMUX_NOTIFY_APP_PROCESS` | `/system/bin/app_process` |
+| `OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS` | unset; set to `1` to suppress whenever Termux is focused |
+| `OPENCODE_TERMUX_NOTIFY_TERMUX_SESSION` | auto-detected Termux session handle override |
 
 ## Build
 
@@ -154,7 +166,30 @@ CLASSPATH="$HOME/.local/share/opencode/bin/focus-state.jar" \
   /system/bin/app_process /system/bin FocusState
 ```
 
-The output is `focused visible topTermux`, for example `1 1 1`.
+The output is `focused visible top`, for example `1 1 1`.
+
+## Multiple Termux sessions
+
+Each Termux terminal session can run its own OpenCode TUI. Every TUI process
+loads its own copy of this plugin and only handles notifications that it
+posted. A notification tap opens the OpenCode session inside the TUI that
+triggered it.
+
+Termux currently does not expose the selected terminal session to other
+processes, and its activity intent cannot select a terminal session. If OpenCode
+is running in more than one Termux session, a notification tap foregrounds
+Termux's current/last terminal session rather than necessarily the tab that
+posted the notification. The correct OpenCode session is already focused in its
+own TUI, so switching to that Termux tab shows it; the plugin cannot switch
+Termux tabs for you. This needs a Termux app API for selecting a session.
+
+Because the focused Termux tab cannot be queried, focus suppression is disabled
+when more than one terminal session is running. This makes notifications
+reliable when you are in another tab, at the cost of also seeing them if you
+leave a second session open while working in the current tab. Use one Termux
+session for strict suppression, or set
+`OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS=1` if missing background-tab notifications
+is preferable.
 
 ## Limitations
 
@@ -164,7 +199,8 @@ versions or OEM builds. It is intentionally Termux-specific.
 
 If Termux:API gains an activity content intent and a tap command/trampoline,
 this plugin can drop both helper jars and the active-notification polling. See
-the upstream feature request linked above.
+the upstream feature request linked above. Selecting an existing Termux
+terminal session from an intent is a separate Termux app capability.
 
 ## License
 

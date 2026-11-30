@@ -19,8 +19,17 @@ public final class TermuxNotify {
     private static final String ACTIVITY = "com.termux.app.TermuxActivity";
     private static final String SERVICE = "com.termux.app.TermuxService";
     private static final String HOME = homeDir();
-    private static final String DEFAULT_QUEUE_DIR = HOME + "/.local/share/opencode/notify-queue";
-    private static final String DEFAULT_DISMISSED_DIR = HOME + "/.local/share/opencode/notify-dismissed";
+    private static final String DEFAULT_DATA_DIR = env("OPENCODE_TERMUX_NOTIFY_DATA",
+            HOME + "/.local/share/opencode");
+    private static final String DEFAULT_QUEUE_DIR = env("OPENCODE_TERMUX_NOTIFY_QUEUE_DIR",
+            DEFAULT_DATA_DIR + "/notify-queue");
+    private static final String DEFAULT_DISMISSED_DIR = env("OPENCODE_TERMUX_NOTIFY_DISMISSED_DIR",
+            DEFAULT_DATA_DIR + "/notify-dismissed");
+
+    private static String env(String name, String fallback) {
+        String value = System.getenv(name);
+        return value == null || value.isEmpty() ? fallback : value;
+    }
 
     private static String homeDir() {
         String home = System.getenv("HOME");
@@ -277,14 +286,15 @@ public final class TermuxNotify {
         return builderClass.getMethod("build").invoke(builder);
     }
 
-    private static void writeQueue(String queueDir, int id, String session, String eventId) {
+    private static void writeQueue(String queueDir, int id, String session, String eventId, String instance) {
         if (session == null || session.isEmpty()) return;
         try {
             ensureDir(queueDir);
             File file = new File(queueDir, id + ".queue");
             try (FileOutputStream out = new FileOutputStream(file);
                  OutputStreamWriter writer = new OutputStreamWriter(out, "UTF-8")) {
-                writer.write(session + "\n" + eventId + "\n" + System.currentTimeMillis() + "\n");
+                writer.write(session + "\n" + eventId + "\n" + System.currentTimeMillis() + "\n"
+                        + instance + "\n");
             }
         } catch (Throwable t) {
             System.out.println("queue write failed: " + t);
@@ -308,6 +318,7 @@ public final class TermuxNotify {
         String content = option(options, "--content", "");
         String eventId = option(options, "--id", "opencode");
         String session = option(options, "--session", "");
+        String instance = option(options, "--instance", "");
         String priority = option(options, "--priority", "default");
         boolean sound = options.containsKey("--sound") && !options.containsKey("--silent");
         String queueDir = option(options, "--queue-dir", DEFAULT_QUEUE_DIR);
@@ -355,7 +366,7 @@ public final class TermuxNotify {
             Class<?> nmClass = Class.forName("android.app.NotificationManager");
             nmClass.getMethod("notify", int.class, Class.forName("android.app.Notification"))
                     .invoke(notificationManager(context), id, notification);
-            writeQueue(queueDir, id, session, eventId);
+            writeQueue(queueDir, id, session, eventId, instance);
             System.out.println("posted " + id);
         } finally {
             if (locked) lock.delete();

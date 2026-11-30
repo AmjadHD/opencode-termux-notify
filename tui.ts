@@ -15,11 +15,24 @@ const RUN_DIR = process.env.OPENCODE_TERMUX_NOTIFY_RUN_DIR || `${DATA_DIR}/notif
 const LOG = process.env.OPENCODE_TERMUX_NOTIFY_LOG || `${DATA_DIR}/termux-tui-plugin.log`
 const MAX_LOG = 2_000_000
 const QUEUE_INTERVAL = 2000
-const TAP_GRACE_MS = 3000
+const QUEUE_MEDIUM_INTERVAL = 1000
+const QUEUE_MEDIUM_AGE_MS = 10 * 60_000
+const QUEUE_FAST_INTERVAL = 500
+const QUEUE_FAST_AGE_MS = 60_000
+const TAP_GRACE_MS = 1000
 const PROCESSOR_LOCK = `${QUEUE_DIR}/.processor.lock`
+const PROCESSOR_LOCK_STALE_MS = 15_000
+const INSTANCE_ID = String(process.pid)
+const INSTANCE_DIR = `${DATA_DIR}/notify-instances`
+const INSTANCE_SESSION = `${INSTANCE_DIR}/${INSTANCE_ID}.session`
+const TERMUX_DATA_DIR = process.env.TERMUX_APP__DATA_DIR || "/data/data/com.termux"
+const TERMUX_PREFS = `${TERMUX_DATA_DIR}/shared_prefs/com.termux_preferences.xml`
+const STRICT_FOCUS = process.env.OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS === "1"
 
 type FocusState = "unknown" | "focused" | "blurred"
 let focusState: FocusState = "unknown"
+let ownTermuxSession = ""
+let wakeQueue: (() => void) | undefined
 
 function log(message: string) {
   try {
@@ -33,6 +46,93 @@ function log(message: string) {
 function short(value: unknown, limit = 200) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim()
   return text.length > limit ? `${text.slice(0, limit)}...` : text
+}
+
+function readTermuxCurrentSession() {
+  try {
+    const xml = readFileSync(TERMUX_PREFS, "utf8")
+    return /<string name="current_session">([^<]*)<\/string>/.exec(xml)?.[1]?.trim() || ""
+  } catch {
+    return ""
+  }
+}
+
+function readStoredOwnSession() {
+  try {
+    if (Date.now() - statSync(INSTANCE_SESSION).mtimeMs > 24 * 60 * 60 * 1000) return ""
+    return readFileSync(INSTANCE_SESSION, "utf8").trim()
+  } catch {
+    return ""
+  }
+}
+
+function persistOwnSession(session: string) {
+  if (!session) return
+  try {
+    mkdirSync(INSTANCE_DIR, { recursive: true })
+    writeFileSync(INSTANCE_SESSION, `${session}\n`)
+  } catch (error) {
+    log(`instance state write failed ${INSTANCE_ID}: ${String(error)}`)
+  }
+}
+
+// Termux keeps one shell process directly under the app process for each
+// terminal session. The app does not expose which session is selected, but
+// this count lets us avoid claiming focus when several tabs are open.
+function termuxSessionCount() {
+  const appPid = Number(process.env.TERMUX_APP_PID)
+  if (!Number.isInteger(appPid) || appPid <= 0) return 1
+  const ttys = new Set<string>()
+  try {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, "utf8")
+        const close = stat.lastIndexOf(")")
+        if (close < 0) continue
+        const fields = stat.slice(close + 2).trim().split(/\s+/)
+        const ppid = Number(fields[1])
+        const tty = fields[4] || "0"
+        if (ppid === appPid && tty !== "0") ttys.add(tty)
+      } catch {}
+    }
+  } catch {}
+  return ttys.size || 1
+}
+
+function pidAlive(value: string) {
+  const pid = Number(value)
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error: any) {
+    return error?.code === "EPERM"
+  }
+}
+
+function queueOwner(path: string) {
+  try {
+    return (readFileSync(path, "utf8").split(/\r?\n/)[3] || "").trim()
+  } catch {
+    return ""
+  }
+}
+
+function queuePollDelay() {
+  let medium = false
+  try {
+    const now = Date.now()
+    for (const entry of readdirSync(QUEUE_DIR)) {
+      if (!entry.endsWith(".queue")) continue
+      try {
+        const age = now - statSync(`${QUEUE_DIR}/${entry}`).mtimeMs
+        if (age < QUEUE_FAST_AGE_MS) return QUEUE_FAST_INTERVAL
+        if (age < QUEUE_MEDIUM_AGE_MS) medium = true
+      } catch {}
+    }
+  } catch {}
+  return medium ? QUEUE_MEDIUM_INTERVAL : QUEUE_INTERVAL
 }
 
 function isLimitError(error: any) {
@@ -181,7 +281,9 @@ function checkActiveIds() {
 function acquireProcessorLock() {
   try {
     try {
-      if (Date.now() - statSync(PROCESSOR_LOCK).mtimeMs < 60_000) return false
+      const owner = readFileSync(PROCESSOR_LOCK, "utf8").trim()
+      const age = Date.now() - statSync(PROCESSOR_LOCK).mtimeMs
+      if (age < PROCESSOR_LOCK_STALE_MS && pidAlive(owner)) return false
       rmSync(PROCESSOR_LOCK, { force: true })
     } catch {}
     writeFileSync(PROCESSOR_LOCK, String(process.pid), { flag: "wx" })
@@ -218,6 +320,45 @@ async function processQueue(context: any) {
     } catch {
       return
     }
+
+    // Queue entries are owned by the TUI process that posted them. Do not let a
+    // different OpenCode instance claim another tab's notification and navigate
+    // its own session list. If the owner is gone, cancel the orphaned
+    // notification instead of leaving an untappable queue entry behind.
+    const owned: string[] = []
+    for (const file of files) {
+      const path = `${QUEUE_DIR}/${file}`
+      const owner = queueOwner(path)
+      if (!owner || owner === INSTANCE_ID) {
+        owned.push(file)
+        continue
+      }
+      if (pidAlive(owner)) continue
+      const id = file.slice(0, -".queue".length)
+      if (!/^\d+$/.test(id)) {
+        rmSync(path, { force: true })
+        continue
+      }
+      const claim = `${path}.processing-${INSTANCE_ID}-${Date.now()}`
+      try {
+        renameSync(path, claim)
+      } catch {
+        continue
+      }
+      let eventID = ""
+      try {
+        eventID = (readFileSync(claim, "utf8").split(/\r?\n/)[1] || "").trim()
+      } catch {}
+      if (eventID) runHelper(["cancel-event", eventID], `cancel orphan ${id}`)
+      else runHelper(["cancel", id], `cancel orphan ${id}`)
+      rmSync(`${QUEUE_DIR}/${id}.inactive`, { force: true })
+      rmSync(`${QUEUE_DIR}/${id}.navigated`, { force: true })
+      rmSync(`${DISMISSED_DIR}/${id}`, { force: true })
+      rmSync(claim, { force: true })
+      log(`orphaned ${id} owner=${owner}`)
+    }
+    files = owned
+
     // One helper call gives us the state of every queued notification. This avoids
     // starting a separate app_process for every notification on every poll.
     const activeIds = files.length ? await checkActiveIds() : new Set<number>()
@@ -248,6 +389,11 @@ async function processQueue(context: any) {
         }
         const sessionID = (lines[0] || "").trim()
         const eventID = (lines[1] || "").trim()
+        const owner = (lines[3] || "").trim()
+        if (owner && owner !== INSTANCE_ID) {
+          keep = true
+          continue
+        }
         if (!sessionID) {
           rmSync(marker, { force: true })
           rmSync(inactive, { force: true })
@@ -295,7 +441,14 @@ async function processQueue(context: any) {
         }
         rmSync(inactive, { force: true })
         rmSync(marker, { force: true })
-        log(`tap ${id} ${sessionID}${eventID ? ` (${eventID})` : ""}`)
+        const postedAt = Number((lines[2] || "").trim())
+        const delay = Number.isFinite(postedAt) && postedAt > 0 ? ` after ${Date.now() - postedAt}ms` : ""
+        const currentSession = readTermuxCurrentSession()
+        const sessionNote =
+          ownTermuxSession && currentSession && currentSession !== ownTermuxSession
+            ? ` termux=${currentSession} own=${ownTermuxSession}`
+            : ""
+        log(`tap ${id} ${sessionID}${eventID ? ` (${eventID})` : ""}${delay}${sessionNote}`)
         try {
           await openSession(context, sessionID)
         } catch (error) {
@@ -325,7 +478,13 @@ async function processQueue(context: any) {
 
 function onFocus() {
   focusState = "focused"
-  log("focus")
+  const current = readTermuxCurrentSession()
+  const sessions = termuxSessionCount()
+  if (current && (!ownTermuxSession || sessions <= 1 || current === ownTermuxSession)) {
+    ownTermuxSession = current
+    persistOwnSession(current)
+  }
+  log(`focus termux=${current || "?"} own=${ownTermuxSession || "?"} sessions=${sessions}`)
 }
 
 function onBlur() {
@@ -333,13 +492,13 @@ function onBlur() {
   log("blur")
 }
 
-function checkFocused(id: string, callback: (focused: boolean) => void) {
+function checkFocused(id: string, callback: (focused: boolean, detail: string) => void) {
   let done = false
   const finish = (focused: boolean, detail: string) => {
     if (done) return
     done = true
     log(`focus check ${id}: ${detail}`)
-    callback(focused)
+    callback(focused, detail)
   }
   try {
     execFile(
@@ -365,6 +524,40 @@ function checkFocused(id: string, callback: (focused: boolean) => void) {
   } catch (error) {
     finish(false, `failed ${String(error)}`)
   }
+}
+
+function focusSuppresses(id: string, callback: (suppressed: boolean) => void) {
+  checkFocused(id, (focused, detail) => {
+    if (!focused) {
+      callback(false)
+      return
+    }
+    if (STRICT_FOCUS) {
+      log(`focus check ${id}: strict mode, suppressing`)
+      callback(true)
+      return
+    }
+    // Termux only exposes the whole activity, not the selected terminal session.
+    // With more than one session open, suppressing here would also hide events
+    // from an OpenCode instance in another tab. Favor delivery in that case.
+    const sessions = termuxSessionCount()
+    if (sessions > 1) {
+      log(`focus check ${id}: ${detail} sessions=${sessions} multi-session allow`)
+      callback(false)
+      return
+    }
+    const current = readTermuxCurrentSession()
+    if (sessions <= 1 && current && current !== ownTermuxSession) {
+      ownTermuxSession = current
+      persistOwnSession(current)
+    }
+    if (ownTermuxSession && current && current !== ownTermuxSession) {
+      log(`focus check ${id}: ${detail} own=${ownTermuxSession} current=${current} session changed`)
+      callback(false)
+      return
+    }
+    callback(true)
+  })
 }
 
 function runHelper(args: string[], label: string) {
@@ -400,18 +593,14 @@ function notify(
   vibrate?: string,
   sessionID?: string,
 ) {
-  if (focusState === "focused") {
-    log(`suppressed ${id}: focused`)
-    return
-  }
   const attention = context?.options?.attention
   if (attention?.enabled === false || attention?.notifications === false) {
     log(`suppressed ${id}: attention notifications disabled`)
     return
   }
   const sound = process.env.OPENCODE_NOTIFY_SOUND !== "0" && attention?.sound !== false
-  checkFocused(id, (focused) => {
-    if (focused) {
+  focusSuppresses(id, (suppressed) => {
+    if (suppressed) {
       log(`suppressed ${id}: termux focused`)
       return
     }
@@ -423,6 +612,7 @@ function notify(
       "--priority", priority,
       "--queue-dir", QUEUE_DIR,
       "--dismissed-dir", DISMISSED_DIR,
+      "--instance", INSTANCE_ID,
     ]
     if (sound) args.push("--sound")
     else args.push("--silent")
@@ -435,7 +625,10 @@ function notify(
       })
       child.on("error", (error) => log(`notification failed ${id}: ${String(error)}`))
       child.unref()
-      log(`notified ${id}: ${title} focus=${focusState}`)
+      wakeQueue?.()
+      setTimeout(() => wakeQueue?.(), 300)
+      setTimeout(() => wakeQueue?.(), 1200)
+      log(`notified ${id}: ${title} focus=${focusState} own=${ownTermuxSession || "?"}`)
     } catch (error) {
       log(`notification failed ${id}: ${String(error)}`)
     }
@@ -445,20 +638,52 @@ function notify(
 export default Plugin.define({
   id: "termux-notify",
   setup(context: any) {
-    log("loaded")
     focusState = "unknown"
+    const currentSession = readTermuxCurrentSession()
+    ownTermuxSession =
+      process.env.OPENCODE_TERMUX_NOTIFY_TERMUX_SESSION ||
+      readStoredOwnSession() ||
+      currentSession
+    if (currentSession && termuxSessionCount() <= 1) ownTermuxSession = currentSession
+    persistOwnSession(ownTermuxSession)
+    log(
+      `loaded instance=${INSTANCE_ID} own=${ownTermuxSession || "?"} current=${currentSession || "?"} sessions=${termuxSessionCount()}`,
+    )
 
+    let queueStopped = false
+    let queueTimer: ReturnType<typeof setTimeout> | undefined
+    const queueLoop = async () => {
+      queueTimer = undefined
+      try {
+        await processQueue(context)
+      } catch (error) {
+        log(`queue failed: ${String(error)}`)
+      }
+      if (queueStopped) return
+      if (queueTimer) clearTimeout(queueTimer)
+      queueTimer = setTimeout(() => void queueLoop(), queuePollDelay())
+    }
+    const wake = () => {
+      if (queueStopped) return
+      if (queueTimer) clearTimeout(queueTimer)
+      queueTimer = setTimeout(() => void queueLoop(), 200)
+    }
+    wakeQueue = wake
+
+    const handleFocus = () => {
+      onFocus()
+      wake()
+    }
     const renderer = context.renderer
     try {
-      renderer?.on?.("focus", onFocus)
+      renderer?.on?.("focus", handleFocus)
       renderer?.on?.("blur", onBlur)
       log("focus listeners attached")
     } catch (error) {
       log(`focus listener failed: ${String(error)}`)
     }
 
-    const queueTimer = setInterval(() => void processQueue(context), QUEUE_INTERVAL)
-    void processQueue(context)
+    void queueLoop()
 
     const forms = new Set<string>()
     const permissions = new Set<string>()
@@ -638,13 +863,15 @@ export default Plugin.define({
 
     return () => {
       log("unloaded")
-      clearInterval(queueTimer)
+      queueStopped = true
+      if (queueTimer) clearTimeout(queueTimer)
+      if (wakeQueue === wake) wakeQueue = undefined
       try {
-        renderer?.off?.("focus", onFocus)
+        renderer?.off?.("focus", handleFocus)
         renderer?.off?.("blur", onBlur)
       } catch {}
       try {
-        renderer?.removeListener?.("focus", onFocus)
+        renderer?.removeListener?.("focus", handleFocus)
         renderer?.removeListener?.("blur", onBlur)
       } catch {}
       focusState = "unknown"

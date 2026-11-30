@@ -1,0 +1,6 @@
+node_modules/
+*.class
+*.jar
+*.log
+*.dex
+.DS_Store

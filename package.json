@@ -1,0 +1,24 @@
+{
+  "name": "opencode-termux-notify",
+  "version": "0.1.0",
+  "description": "Android/Termux notifications for OpenCode2 with focus suppression and tap-to-session navigation",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./tui": "./tui.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AmjadHD/opencode-termux-notify.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AmjadHD/opencode-termux-notify/issues"
+  },
+  "homepage": "https://github.com/AmjadHD/opencode-termux-notify#readme",
+  "keywords": [
+    "opencode",
+    "termux",
+    "android",
+    "notifications"
+  ]
+}

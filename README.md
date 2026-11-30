@@ -89,9 +89,13 @@ enabled. Restart the OpenCode TUI after changing the configuration.
   tap from a swipe marker.
 - Focus is checked through the Android activity task state. With one Termux
   terminal session, notifications are suppressed while Termux is focused. With
-  more than one session, Termux does not expose which tab is selected, so
-  notifications are delivered even while Termux is in the foreground. Set
-  `OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS=1` to suppress in that case too.
+  more than one session, Termux does not expose which tab is selected, so the
+  plugin suppresses events for the OpenCode session currently on screen and
+  delivers events for other OpenCode sessions. This avoids a finished
+  notification for the session you are reading while still surfacing background
+  agents. Set `OPENCODE_TERMUX_NOTIFY_ALLOW_MULTI_SESSION=1` to always deliver
+  with multiple Termux sessions, or `OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS=1` to
+  suppress everything while Termux is focused.
 - Finished/failed notifications use run-specific IDs, and helper/plugin locks
   prevent duplicate posts and navigation when the TUI hot-reloads.
 
@@ -132,6 +136,7 @@ The plugin honors OpenCode's attention settings:
 | `OPENCODE_TERMUX_NOTIFY_LOG` | `$DATA/termux-tui-plugin.log` |
 | `OPENCODE_TERMUX_NOTIFY_APP_PROCESS` | `/system/bin/app_process` |
 | `OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS` | unset; set to `1` to suppress whenever Termux is focused |
+| `OPENCODE_TERMUX_NOTIFY_ALLOW_MULTI_SESSION` | unset; set to `1` to deliver all notifications with multiple Termux sessions |
 | `OPENCODE_TERMUX_NOTIFY_TERMUX_SESSION` | auto-detected Termux session handle override |
 
 ## Build
@@ -189,13 +194,20 @@ posted the notification. The correct OpenCode session is already focused in its
 own TUI, so switching to that Termux tab shows it; the plugin cannot switch
 Termux tabs for you. This needs a Termux app API for selecting a session.
 
-Because the focused Termux tab cannot be queried, focus suppression is disabled
-when more than one terminal session is running. This makes notifications
-reliable when you are in another tab, at the cost of also seeing them if you
-leave a second session open while working in the current tab. Use one Termux
-session for strict suppression, or set
-`OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS=1` if missing background-tab notifications
-is preferable.
+Because the focused Termux tab cannot be queried, suppression uses the OpenCode
+TUI's current route as a proxy when more than one terminal session is running:
+it suppresses events for the OpenCode session currently on screen and delivers
+events for other OpenCode sessions. This prevents a duplicate notification for
+the session you are actively viewing while keeping notifications for background
+agents.
+
+The proxy cannot tell when the TUI itself is in a background Termux tab: that
+TUI still reports its own current session, so a notification for it may be
+suppressed. If you run separate OpenCode TUIs in separate Termux tabs and need
+every notification, set `OPENCODE_TERMUX_NOTIFY_ALLOW_MULTI_SESSION=1` to
+restore allow-all behavior. Alternatively, set
+`OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS=1` to suppress every notification while
+Termux is focused.
 
 ## Limitations
 

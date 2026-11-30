@@ -34,6 +34,7 @@ const INSTANCE_SESSION = `${INSTANCE_DIR}/${INSTANCE_ID}.session`
 const TERMUX_DATA_DIR = process.env.TERMUX_APP__DATA_DIR || "/data/data/com.termux"
 const TERMUX_PREFS = `${TERMUX_DATA_DIR}/shared_prefs/com.termux_preferences.xml`
 const STRICT_FOCUS = process.env.OPENCODE_TERMUX_NOTIFY_STRICT_FOCUS === "1"
+const ALLOW_MULTI_SESSION = process.env.OPENCODE_TERMUX_NOTIFY_ALLOW_MULTI_SESSION === "1"
 
 type FocusState = "unknown" | "focused" | "blurred"
 let focusState: FocusState = "unknown"
@@ -63,6 +64,21 @@ function readTermuxCurrentSession() {
   } catch {
     return ""
   }
+}
+
+// The OpenCode TUI knows which session is currently on screen even though
+// Termux does not expose which terminal tab is selected.
+function currentOpenCodeSession(context: any) {
+  try {
+    const route = context.ui?.router?.current?.()
+    const sessionID = route?.sessionID ?? route?.params?.sessionID ?? route?.params?.id
+    if (route?.type === "session" && sessionID) return String(sessionID)
+  } catch {}
+  try {
+    const active = context.ui?.tabs?.list?.().find?.((tab: any) => tab?.active)
+    if (active?.sessionID) return String(active.sessionID)
+  } catch {}
+  return ""
 }
 
 function readStoredOwnSession() {
@@ -609,7 +625,12 @@ function checkFocused(id: string, callback: (focused: boolean, detail: string) =
   }
 }
 
-function focusSuppresses(id: string, callback: (suppressed: boolean) => void) {
+function focusSuppresses(
+  id: string,
+  sessionID: string | undefined,
+  context: any,
+  callback: (suppressed: boolean) => void,
+) {
   checkFocused(id, (focused, detail) => {
     if (!focused) {
       callback(false)
@@ -621,11 +642,27 @@ function focusSuppresses(id: string, callback: (suppressed: boolean) => void) {
       return
     }
     // Termux only exposes the whole activity, not the selected terminal session.
-    // With more than one session open, suppressing here would also hide events
-    // from an OpenCode instance in another tab. Favor delivery in that case.
+    // With more than one session open, suppress only events for the OpenCode
+    // session currently on screen; background sessions should still notify.
     const sessions = termuxSessionCount()
     if (sessions > 1) {
-      log(`focus check ${id}: ${detail} sessions=${sessions} multi-session allow`)
+      if (ALLOW_MULTI_SESSION) {
+        log(`focus check ${id}: ${detail} sessions=${sessions} multi-session allow-all`)
+        callback(false)
+        return
+      }
+      const activeSession = currentOpenCodeSession(context)
+      const eventSession = sessionID ? String(sessionID) : ""
+      if (activeSession && eventSession && activeSession === eventSession) {
+        log(
+          `focus check ${id}: ${detail} sessions=${sessions} active=${activeSession} event=${eventSession} active-session suppress`,
+        )
+        callback(true)
+        return
+      }
+      log(
+        `focus check ${id}: ${detail} sessions=${sessions} active=${activeSession || "?"} event=${eventSession || "?"} background-session allow`,
+      )
       callback(false)
       return
     }
@@ -682,7 +719,7 @@ function notify(
     return
   }
   const sound = process.env.OPENCODE_NOTIFY_SOUND !== "0" && attention?.sound !== false
-  focusSuppresses(id, (suppressed) => {
+  focusSuppresses(id, sessionID, context, (suppressed) => {
     if (suppressed) {
       log(`suppressed ${id}: termux focused`)
       return

@@ -192,7 +192,8 @@ is running in more than one Termux session, a notification tap foregrounds
 Termux's current/last terminal session rather than necessarily the tab that
 posted the notification. The correct OpenCode session is already focused in its
 own TUI, so switching to that Termux tab shows it; the plugin cannot switch
-Termux tabs for you. This needs a Termux app API for selecting a session.
+Termux tabs for you. This needs a Termux app API for selecting a session:
+[termux/termux-app#5471](https://github.com/termux/termux-app/issues/5471).
 
 Because the focused Termux tab cannot be queried, suppression uses the OpenCode
 TUI's current route as a proxy when more than one terminal session is running:
@@ -218,7 +219,8 @@ versions or OEM builds. It is intentionally Termux-specific.
 If Termux:API gains an activity content intent and a tap command/trampoline,
 this plugin can drop both helper jars and the active-notification polling. See
 the upstream feature request linked above. Selecting an existing Termux
-terminal session from an intent is a separate Termux app capability.
+terminal session from an intent is a separate Termux app capability, tracked in
+[termux/termux-app#5471](https://github.com/termux/termux-app/issues/5471).
 
 ## License
 

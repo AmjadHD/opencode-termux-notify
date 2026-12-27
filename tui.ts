@@ -1,6 +1,5 @@
-// Termux/Android notifications for OpenCode2, using the built-in TUI plugin API.
-// This build resolves @opencode-ai/plugin/tui; newer builds may use @opencode/plugin/tui.
-import { Plugin } from "@opencode-ai/plugin/tui"
+// Termux/Android notifications for OpenCode, using the built-in TUI plugin API.
+import { Plugin } from "@opencode/plugin/tui"
 import { execFile, spawn } from "node:child_process"
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 

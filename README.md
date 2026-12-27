@@ -1,6 +1,6 @@
 # OpenCode Termux Notify
 
-Android notifications for OpenCode2 running in Termux, with focus suppression
+Android notifications for OpenCode running in Termux, with focus suppression
 and tap-to-session navigation.
 
 - form / question waiting for input
@@ -28,7 +28,7 @@ its notification actions use service `PendingIntent`s, which cannot foreground
 
 ## Requirements
 
-- Termux (`com.termux`) with the OpenCode2 TUI
+- Termux (`com.termux`) with the OpenCode TUI
 - Android 8 or newer
 - Notification permission enabled for Termux
 - `javac`, `d8`, and `python3` to build the helpers
@@ -46,6 +46,10 @@ git clone https://github.com/AmjadHD/opencode-termux-notify.git \
 cd "$CONFIG/plugins/termux-notify"
 ./install.sh
 ```
+
+These instructions target OpenCode 2.6.7 and newer, which provides the
+`@opencode/plugin/tui` module. For the legacy `opencode2` client, use the
+`v0.1.3` tag instead.
 
 `install.sh` builds the helper jars into
 `~/.local/share/opencode/bin` and makes sure the plugin is visible to OpenCode.
@@ -160,7 +164,7 @@ files.
 - If notifications are missing, check
   `~/.local/share/opencode/termux-tui-plugin.log` and confirm Termux has
   notification permission.
-- Confirm the plugin is listed by `opencode2 plugin list`.
+- Confirm the plugin is listed by `opencode plugin list`.
 - If the TUI was hot-reloaded repeatedly and events are logged twice, fully
   restart the TUI to clear old plugin instances.
 - Test the helper directly:

@@ -31,7 +31,8 @@ its notification actions use service `PendingIntent`s, which cannot foreground
 - Termux (`com.termux`) with the OpenCode TUI
 - Android 8 or newer
 - Notification permission enabled for Termux
-- `javac`, `d8`, and `python3` to build the helpers
+- `curl` and `sha256sum` for the verified release download
+- `javac`, `d8`, and `python3` only for a local build from source
 - No Termux:API, companion app, or overlay permission required
 
 ## Install
@@ -51,10 +52,17 @@ These instructions target OpenCode 2.6.7 and newer, which provides the
 `@opencode/plugin/tui` module. For the legacy `opencode2` client, use the
 `v0.1.3` tag instead.
 
-`install.sh` builds the helper jars into
-`~/.local/share/opencode/bin` and makes sure the plugin is visible to OpenCode.
-If you cloned somewhere else, it creates a symlink under the plugin directory
-instead of overwriting an existing installation.
+`install.sh` downloads `termux-notify.jar`, `focus-state.jar`, and
+`SHA256SUMS` from the GitHub Release matching the version in `package.json`,
+verifies the checksums, and installs the jars read-only in
+`~/.local/share/opencode/bin`. If the download or verification fails, it falls
+back to building the jars from source. To skip the download and build locally,
+run `./install.sh --local-build` or set
+`OPENCODE_TERMUX_NOTIFY_LOCAL_BUILD=1`.
+
+The script also makes sure the plugin is visible to OpenCode. If you cloned
+somewhere else, it creates a symlink under the plugin directory instead of
+overwriting an existing installation.
 
 Make sure the plugin is enabled in `~/.config/opencode/cli.json`:
 
@@ -143,7 +151,16 @@ The plugin honors OpenCode's attention settings:
 | `OPENCODE_TERMUX_NOTIFY_ALLOW_MULTI_SESSION` | unset; set to `1` to deliver all notifications with multiple Termux sessions |
 | `OPENCODE_TERMUX_NOTIFY_TERMUX_SESSION` | auto-detected Termux session handle override |
 
-## Build
+## Build and releases
+
+Tagged releases are built by
+[`.github/workflows/release.yml`](.github/workflows/release.yml). The workflow
+uses JDK 21 and a pinned, checksum-verified R8 jar for `d8`, runs
+`helpers/build.sh`, generates `SHA256SUMS`, and attaches
+`termux-notify.jar`, `focus-state.jar`, and `SHA256SUMS` to the GitHub Release.
+The repository itself stays source-only.
+
+To build locally:
 
 ```sh
 ./helpers/build.sh
